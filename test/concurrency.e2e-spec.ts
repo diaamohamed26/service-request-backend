@@ -1,4 +1,11 @@
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import {
+  describe,
+  it,
+  expect,
+  beforeAll,
+  beforeEach,
+  afterAll,
+} from 'vitest';
 import request from 'supertest';
 import { createTestContext } from './e2e-helpers.js';
 
@@ -9,8 +16,29 @@ describe('Provider assignment concurrency (e2e)', () => {
     ctx = await createTestContext();
   });
 
+  beforeEach(async () => {
+    // Reset assignments left by previous tests.
+    await ctx.prisma.serviceRequest.updateMany({
+      where: {
+        providerId: { in: [ctx.provider.id, ctx.provider2.id] },
+        status: 'ACCEPTED',
+      },
+      data: {
+        providerId: null,
+        status: 'PENDING',
+      },
+    });
+
+    await ctx.prisma.user.updateMany({
+      where: { id: { in: [ctx.provider.id, ctx.provider2.id] } },
+      data: { availability: 'AVAILABLE' },
+    });
+  });
+
   afterAll(async () => {
-    await ctx.cleanup();
+    if (ctx) {
+      await ctx.cleanup();
+    }
   });
 
   async function createRequest() {
@@ -35,61 +63,120 @@ describe('Provider assignment concurrency (e2e)', () => {
       request(ctx.app.getHttpServer())
         .post(`/api/requests/${created.id}/accept`)
         .set('Authorization', `Bearer ${ctx.providerToken}`),
-
       request(ctx.app.getHttpServer())
         .post(`/api/requests/${created.id}/accept`)
         .set('Authorization', `Bearer ${ctx.provider2Token}`),
     ]);
 
-    const statuses = results.map((result) => result.status).sort((a, b) => a - b);
+    const statuses = results
+      .map((result) => result.status)
+      .sort((a, b) => a - b);
 
     expect(statuses).toEqual([201, 409]);
+
+    const saved = await ctx.prisma.serviceRequest.findUnique({
+      where: { id: created.id },
+    });
+
+    expect(saved?.status).toBe('ACCEPTED');
+    expect([ctx.provider.id, ctx.provider2.id]).toContain(
+      saved?.providerId,
+    );
+  });
+
+  it('handles availability changes during request acceptance', async () => {
+    const created = await createRequest();
+
+    const [availabilityResult, acceptanceResult] = await Promise.all([
+      request(ctx.app.getHttpServer())
+        .patch('/api/providers/me/availability')
+        .set('Authorization', `Bearer ${ctx.providerToken}`)
+        .send({ availability: 'UNAVAILABLE' }),
+      request(ctx.app.getHttpServer())
+        .post(`/api/requests/${created.id}/accept`)
+        .set('Authorization', `Bearer ${ctx.providerToken}`),
+    ]);
+
+    expect(availabilityResult.status).toBe(200);
+    expect([201, 403]).toContain(acceptanceResult.status);
 
     const savedRequest = await ctx.prisma.serviceRequest.findUnique({
       where: { id: created.id },
     });
 
-    expect(savedRequest?.status).toBe('ACCEPTED');
-    expect([ctx.provider.id, ctx.provider2.id]).toContain(
-      savedRequest?.providerId,
-    );
+    const savedProvider = await ctx.prisma.user.findUnique({
+      where: { id: ctx.provider.id },
+    });
 
-    const winningToken =
-      savedRequest?.providerId === ctx.provider.id
-        ? ctx.providerToken
-        : ctx.provider2Token;
+    expect(savedProvider?.availability).toBe('UNAVAILABLE');
 
-    await request(ctx.app.getHttpServer())
-      .post(`/api/requests/${created.id}/complete`)
-      .set('Authorization', `Bearer ${winningToken}`)
-      .expect(201);
+    if (acceptanceResult.status === 201) {
+      expect(savedRequest?.status).toBe('ACCEPTED');
+      expect(savedRequest?.providerId).toBe(ctx.provider.id);
+    } else {
+      expect(savedRequest?.status).toBe('PENDING');
+      expect(savedRequest?.providerId).toBeNull();
+    }
   });
 
-  it('prevents a provider from accepting a second active request', async () => {
+  it('prevents the same provider from accepting two different requests concurrently', async () => {
     const first = await createRequest();
     const second = await createRequest();
 
-    await request(ctx.app.getHttpServer())
-      .post(`/api/requests/${first.id}/accept`)
-      .set('Authorization', `Bearer ${ctx.providerToken}`)
-      .expect(201);
+    const results = await Promise.all([
+      request(ctx.app.getHttpServer())
+        .post(`/api/requests/${first.id}/accept`)
+        .set('Authorization', `Bearer ${ctx.providerToken}`),
+      request(ctx.app.getHttpServer())
+        .post(`/api/requests/${second.id}/accept`)
+        .set('Authorization', `Bearer ${ctx.providerToken}`),
+    ]);
 
-    await request(ctx.app.getHttpServer())
-      .post(`/api/requests/${second.id}/accept`)
-      .set('Authorization', `Bearer ${ctx.providerToken}`)
-      .expect(409);
+    const statuses = results
+      .map((result) => result.status)
+      .sort((a, b) => a - b);
 
-    const savedSecond = await ctx.prisma.serviceRequest.findUnique({
-      where: { id: second.id },
+    expect(statuses).toEqual([201, 409]);
+
+    const activeRequests = await ctx.prisma.serviceRequest.count({
+      where: {
+        providerId: ctx.provider.id,
+        status: 'ACCEPTED',
+      },
     });
 
-    expect(savedSecond?.status).toBe('PENDING');
-    expect(savedSecond?.providerId).toBeNull();
+    expect(activeRequests).toBe(1);
+  });
 
-    await request(ctx.app.getHttpServer())
-      .post(`/api/requests/${first.id}/complete`)
-      .set('Authorization', `Bearer ${ctx.providerToken}`)
-      .expect(201);
+  it('prevents repeated acceptance of the same request', async () => {
+    const created = await createRequest();
+
+    const firstAttempt = await request(ctx.app.getHttpServer())
+      .post(`/api/requests/${created.id}/accept`)
+      .set('Authorization', `Bearer ${ctx.providerToken}`);
+
+    const repeatedAttempt = await request(ctx.app.getHttpServer())
+      .post(`/api/requests/${created.id}/accept`)
+      .set('Authorization', `Bearer ${ctx.providerToken}`);
+
+    expect(firstAttempt.status).toBe(201);
+    expect(repeatedAttempt.status).toBe(409);
+
+    const saved = await ctx.prisma.serviceRequest.findUnique({
+      where: { id: created.id },
+    });
+
+    expect(saved?.status).toBe('ACCEPTED');
+    expect(saved?.providerId).toBe(ctx.provider.id);
+
+    const assignments = await ctx.prisma.serviceRequest.count({
+      where: {
+        id: created.id,
+        providerId: ctx.provider.id,
+      },
+    });
+
+    expect(assignments).toBe(1);
   });
 
   it('prevents an unavailable provider from accepting a request', async () => {

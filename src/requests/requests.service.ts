@@ -64,17 +64,43 @@ export class RequestsService {
   async accept(requestId: string, providerId: string) {
     try {
       return await this.prisma.$transaction(async (tx) => {
+        const providers = await tx.$queryRaw<Array<{ id: string }>>`
+          SELECT "id"
+          FROM "users"
+          WHERE "id" = ${providerId}::uuid
+          FOR UPDATE
+        `;
+
+        if (providers.length === 0) {
+          throw new ForbiddenException('Invalid service provider');
+        }
+
         const provider = await tx.user.findUnique({
           where: { id: providerId },
           select: { role: true, availability: true },
         });
 
         if (!provider || provider.role !== 'SERVICE_PROVIDER') {
-          throw new ForbiddenException('Only service providers can accept requests');
+          throw new ForbiddenException(
+            'Only service providers can accept requests',
+          );
         }
 
         if (provider.availability !== 'AVAILABLE') {
-          throw new ForbiddenException('You must be available to accept requests');
+          throw new ForbiddenException(
+            'You must be available to accept requests',
+          );
+        }
+
+        const activeRequest = await tx.serviceRequest.findFirst({
+          where: { providerId, status: 'ACCEPTED' },
+          select: { id: true },
+        });
+
+        if (activeRequest) {
+          throw new ConflictException(
+            'You already have an active request assigned to you',
+          );
         }
 
         const result = await tx.serviceRequest.updateMany({
@@ -94,7 +120,9 @@ export class RequestsService {
             where: { id: requestId },
           });
 
-          if (!request) throw new NotFoundException('Request not found');
+          if (!request) {
+            throw new NotFoundException('Request not found');
+          }
 
           throw new ConflictException('Request is no longer available');
         }
@@ -116,7 +144,7 @@ export class RequestsService {
         typeof error === 'object' &&
         error !== null &&
         'code' in error &&
-        error.code === 'P2002'
+        (error.code === 'P2002' || error.code === 'P2034')
       ) {
         throw new ConflictException(
           'You already have an active request assigned to you',
@@ -135,11 +163,15 @@ export class RequestsService {
     if (!request) throw new NotFoundException('Request not found');
 
     if (request.providerId !== providerId) {
-      throw new ForbiddenException('You are not assigned to this request');
+      throw new ForbiddenException(
+        'You are not assigned to this request',
+      );
     }
 
     if (request.status !== 'ACCEPTED') {
-      throw new ConflictException('Only accepted requests can be completed');
+      throw new ConflictException(
+        'Only accepted requests can be completed',
+      );
     }
 
     const result = await this.prisma.serviceRequest.updateMany({
@@ -168,11 +200,15 @@ export class RequestsService {
     if (!request) throw new NotFoundException('Request not found');
 
     if (request.customerId !== customerId) {
-      throw new ForbiddenException('You cannot cancel another customer request');
+      throw new ForbiddenException(
+        'You cannot cancel another customer request',
+      );
     }
 
     if (request.status !== 'PENDING') {
-      throw new ConflictException('Only pending requests can be cancelled');
+      throw new ConflictException(
+        'Only pending requests can be cancelled',
+      );
     }
 
     const result = await this.prisma.serviceRequest.updateMany({
