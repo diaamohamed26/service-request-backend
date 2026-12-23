@@ -1,0 +1,4 @@
+export enum UserRole {
+  CUSTOMER = 'CUSTOMER',
+  SERVICE_PROVIDER = 'SERVICE_PROVIDER',
+}

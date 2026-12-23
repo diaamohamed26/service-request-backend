@@ -1,0 +1,69 @@
+generator client {
+  provider = "prisma-client"
+  output   = "../src/generated/prisma"
+}
+
+datasource db {
+  provider = "postgresql"
+}
+
+enum UserRole {
+  CUSTOMER
+  SERVICE_PROVIDER
+}
+
+enum ProviderAvailability {
+  AVAILABLE
+  UNAVAILABLE
+}
+
+enum RequestStatus {
+  PENDING
+  ACCEPTED
+  COMPLETED
+  CANCELLED
+}
+
+model User {
+  id           String                @id @default(uuid()) @db.Uuid
+  name         String
+  email        String                @unique
+  passwordHash String
+  role         UserRole
+  availability ProviderAvailability?
+
+  customerRequests ServiceRequest[] @relation("CustomerRequests")
+  providerRequests ServiceRequest[] @relation("ProviderRequests")
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([role])
+  @@map("users")
+}
+
+model ServiceRequest {
+  id String @id @default(uuid()) @db.Uuid
+
+  customerId String @db.Uuid
+  providerId String? @db.Uuid
+
+  customer User  @relation("CustomerRequests", fields: [customerId], references: [id], onDelete: Restrict)
+  provider User? @relation("ProviderRequests", fields: [providerId], references: [id], onDelete: Restrict)
+
+  pickupLatitude  Float
+  pickupLongitude Float
+
+  destinationLatitude  Float
+  destinationLongitude Float
+
+  status RequestStatus @default(PENDING)
+
+  createdAt DateTime @default(now())
+  updatedAt DateTime @updatedAt
+
+  @@index([customerId, createdAt])
+  @@index([providerId, status])
+  @@index([status, createdAt])
+  @@map("service_requests")
+}
